@@ -1,0 +1,45 @@
+services:
+  - type: web
+    name: buenostream
+    runtime: node
+    plan: starter
+    buildCommand: npm install && npx drizzle-kit push --force && npm run build
+    startCommand: npm run start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        fromDatabase:
+          name: buenostream-db
+          property: connectionString
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: ADMIN_EMAIL
+        value: admin@buenostream.tv
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: NEXT_PUBLIC_APP_URL
+        sync: false
+      - key: BACKUP_APK_URL
+        sync: false
+      - key: MAX_UPLOAD_SIZE_MB
+        value: "250"
+      - key: S3_ENDPOINT
+        sync: false
+      - key: S3_REGION
+        value: auto
+      - key: S3_BUCKET
+        sync: false
+      - key: S3_ACCESS_KEY_ID
+        sync: false
+      - key: S3_SECRET_ACCESS_KEY
+        sync: false
+      - key: S3_PUBLIC_BASE_URL
+        sync: false
+
+databases:
+  - name: buenostream-db
+    plan: basic-256mb
+    databaseName: buenostream
+    user: buenostream
