@@ -3,7 +3,7 @@ services:
     name: buenostream
     runtime: node
     plan: starter
-    buildCommand: npm install && npx drizzle-kit push --force && npm run build
+    buildCommand: npm ci --include=dev && ./node_modules/.bin/drizzle-kit push --force && npm run build
     startCommand: npm run start
     healthCheckPath: /api/health
     envVars:
