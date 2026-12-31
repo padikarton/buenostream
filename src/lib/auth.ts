@@ -3,7 +3,7 @@ import { cookies } from "next/headers";
 import { and, eq, gt } from "drizzle-orm";
 import { db } from "@/db";
 import { adminSessions, adminUsers } from "@/db/schema";
-import { env } from "@/lib/env";
+import { getEnv } from "@/lib/env";
 
 const SESSION_COOKIE_NAME = "buenostream_admin_session";
 const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 7; // 7 days
@@ -25,14 +25,14 @@ export function verifyPassword(password: string, storedHash: string): boolean {
 
 function hashToken(rawToken: string): string {
   return crypto
-    .createHmac("sha256", env.SESSION_SECRET)
+    .createHmac("sha256", getEnv().SESSION_SECRET)
     .update(rawToken)
     .digest("hex");
 }
 
 function signCookieValue(rawToken: string): string {
   const sig = crypto
-    .createHmac("sha256", env.SESSION_SECRET)
+    .createHmac("sha256", getEnv().SESSION_SECRET)
     .update(rawToken)
     .digest("hex");
   return `${rawToken}.${sig}`;
@@ -44,7 +44,7 @@ function verifyCookieValue(cookieVal: string): string | null {
   const [rawToken, sig] = parts;
   if (!rawToken || !sig) return null;
   const expectedSig = crypto
-    .createHmac("sha256", env.SESSION_SECRET)
+    .createHmac("sha256", getEnv().SESSION_SECRET)
     .update(rawToken)
     .digest("hex");
   const a = Buffer.from(sig, "hex");
@@ -55,10 +55,11 @@ function verifyCookieValue(cookieVal: string): string | null {
 }
 
 export async function ensureAdminUserExists() {
+  const runtimeEnv = getEnv();
   const existing = await db
     .select()
     .from(adminUsers)
-    .where(eq(adminUsers.email, env.ADMIN_EMAIL.toLowerCase()))
+    .where(eq(adminUsers.email, runtimeEnv.ADMIN_EMAIL.toLowerCase()))
     .limit(1);
 
   if (existing.length > 0) return existing[0];
@@ -66,8 +67,8 @@ export async function ensureAdminUserExists() {
   const [created] = await db
     .insert(adminUsers)
     .values({
-      email: env.ADMIN_EMAIL.toLowerCase(),
-      passwordHash: hashPassword(env.ADMIN_PASSWORD),
+      email: runtimeEnv.ADMIN_EMAIL.toLowerCase(),
+      passwordHash: hashPassword(runtimeEnv.ADMIN_PASSWORD),
       name: "BuenoStream Admin",
     })
     .returning();
@@ -76,6 +77,7 @@ export async function ensureAdminUserExists() {
 }
 
 export async function createAdminSession(adminId: string) {
+  const runtimeEnv = getEnv();
   const rawToken = crypto.randomBytes(32).toString("hex");
   const tokenHash = hashToken(rawToken);
   const expiresAt = new Date(Date.now() + SESSION_TTL_MS);
@@ -90,7 +92,7 @@ export async function createAdminSession(adminId: string) {
   cookieStore.set(SESSION_COOKIE_NAME, signCookieValue(rawToken), {
     httpOnly: true,
     sameSite: "lax",
-    secure: env.NODE_ENV === "production",
+    secure: runtimeEnv.NODE_ENV === "production",
     path: "/",
     expires: expiresAt,
   });

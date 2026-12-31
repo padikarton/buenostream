@@ -3,7 +3,7 @@ import { count } from "drizzle-orm";
 import { db } from "@/db";
 import { mirrors, releaseBlobs, releases } from "@/db/schema";
 import { ensureAdminUserExists } from "@/lib/auth";
-import { env } from "@/lib/env";
+import { getEnv } from "@/lib/env";
 
 function createMinimalZipBuffer(fileName: string, contentText: string): Buffer {
   const nameBuf = Buffer.from(fileName, "utf8");
@@ -77,14 +77,15 @@ const globalForSeed = globalThis as typeof globalThis & {
 };
 
 async function runSeedInternal() {
+  const runtimeEnv = getEnv();
   await ensureAdminUserExists();
 
   const [{ value: releaseCount }] = await db.select({ value: count() }).from(releases);
   const [{ value: mirrorCount }] = await db.select({ value: count() }).from(mirrors);
 
-  if (releaseCount === 0 && env.NODE_ENV !== "production") {
+  if (releaseCount === 0 && runtimeEnv.NODE_ENV !== "production") {
     const backupApkUrl =
-      env.BACKUP_APK_URL ?? "https://mirror.buenostream.tv/buenostream-latest.apk";
+      runtimeEnv.BACKUP_APK_URL ?? "https://mirror.buenostream.tv/buenostream-latest.apk";
 
     const apkV240 = createMinimalZipBuffer(
       "AndroidManifest.xml",
@@ -230,9 +231,12 @@ async function runSeedInternal() {
   }
 
   if (mirrorCount === 0) {
-    const appBase = env.NEXT_PUBLIC_APP_URL?.replace(/\/+$/, "") || "https://buenostream.onrender.com";
+    const appBase =
+      runtimeEnv.NEXT_PUBLIC_APP_URL?.replace(/\/+$/, "") ||
+      "https://buenostream.onrender.com";
     const backupApk =
-      env.BACKUP_APK_URL || "https://mirror.buenostream.tv/buenostream-latest.apk";
+      runtimeEnv.BACKUP_APK_URL ||
+      "https://mirror.buenostream.tv/buenostream-latest.apk";
 
     await db.insert(mirrors).values([
       {

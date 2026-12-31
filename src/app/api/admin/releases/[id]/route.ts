@@ -6,6 +6,8 @@ import { releases } from "@/db/schema";
 import { getAdminSession } from "@/lib/auth";
 import { deleteReleaseBinary } from "@/lib/storage";
 
+export const dynamic = "force-dynamic";
+
 const patchSchema = z.object({
   title: z.string().min(1).max(200).optional(),
   version: z.string().min(1).max(64).optional(),

@@ -18,7 +18,7 @@ import {
   uploadReleaseBinary,
   validateReleaseFile,
 } from "@/lib/storage";
-import { env } from "@/lib/env";
+import { getEnv } from "@/lib/env";
 
 export const dynamic = "force-dynamic";
 
@@ -73,10 +73,11 @@ async function stageMultipartUpload(
     throw new UploadRequestError("The upload body is empty.");
   }
 
+  const runtimeEnv = getEnv();
   const parser = Busboy({
     headers: { "content-type": contentType },
     limits: {
-      fileSize: env.maxUploadBytes,
+      fileSize: runtimeEnv.maxUploadBytes,
       files: 1,
       fields: 16,
       fieldSize: 64 * 1024,
@@ -130,7 +131,7 @@ async function stageMultipartUpload(
     fileName = safeName;
     fileContentType = validation.contentType;
     file.on("limit", () => {
-      inputError = `File exceeds maximum allowed size of ${env.MAX_UPLOAD_SIZE_MB} MB.`;
+      inputError = `File exceeds maximum allowed size of ${runtimeEnv.MAX_UPLOAD_SIZE_MB} MB.`;
     });
     fileTask = pipeline(
       file,
@@ -139,7 +140,7 @@ async function stageMultipartUpload(
     ).then(() => {
       if (file.truncated) {
         throw new UploadRequestError(
-          `File exceeds maximum allowed size of ${env.MAX_UPLOAD_SIZE_MB} MB.`
+          `File exceeds maximum allowed size of ${runtimeEnv.MAX_UPLOAD_SIZE_MB} MB.`
         );
       }
       sha256 = hash.digest("hex");
@@ -207,7 +208,8 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  if (env.NODE_ENV === "production" && !env.isS3Configured) {
+  const runtimeEnv = getEnv();
+  if (runtimeEnv.NODE_ENV === "production" && !runtimeEnv.isS3Configured) {
     return NextResponse.json(
       {
         error:
@@ -278,11 +280,11 @@ export async function POST(req: NextRequest) {
       storageUrl: string | null;
     };
     const legacyDevBlob =
-      env.isS3Configured
+      runtimeEnv.isS3Configured
         ? null
         : await readFile(/*turbopackIgnore: true*/ staged.tempPath);
 
-    if (env.isS3Configured) {
+    if (runtimeEnv.isS3Configured) {
       const s3Storage = await uploadReleaseBinary({
         releaseId: newReleaseId,
         fileName,

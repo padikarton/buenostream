@@ -8,7 +8,7 @@ import { Readable } from "node:stream";
 import { eq } from "drizzle-orm";
 import { db } from "@/db";
 import { releaseBlobs } from "@/db/schema";
-import { env } from "@/lib/env";
+import { getEnv } from "@/lib/env";
 
 const ALLOWED_EXTENSIONS = new Set([
   ".apk",
@@ -27,24 +27,56 @@ const ALLOWED_EXTENSIONS = new Set([
   ".ts",
 ]);
 
-let s3ClientInstance: S3Client | null = null;
+type RuntimeEnv = ReturnType<typeof getEnv>;
 
-function getS3Client(): S3Client {
-  if (!env.isS3Configured) {
+let s3ClientInstance:
+  | {
+      endpoint: string | undefined;
+      region: string;
+      accessKeyId: string;
+      secretAccessKey: string;
+      forcePathStyle: boolean;
+      client: S3Client;
+    }
+  | null = null;
+
+function getS3Client(runtimeEnv: RuntimeEnv): S3Client {
+  if (!runtimeEnv.isS3Configured) {
     throw new Error("S3 object storage is not configured");
   }
-  if (!s3ClientInstance) {
-    s3ClientInstance = new S3Client({
-      region: env.S3_REGION || "auto",
-      endpoint: env.S3_ENDPOINT || undefined,
-      forcePathStyle: Boolean(env.S3_ENDPOINT),
-      credentials: {
-        accessKeyId: env.S3_ACCESS_KEY_ID!,
-        secretAccessKey: env.S3_SECRET_ACCESS_KEY!,
-      },
-    });
+
+  const credentials = {
+    accessKeyId: runtimeEnv.S3_ACCESS_KEY_ID!,
+    secretAccessKey: runtimeEnv.S3_SECRET_ACCESS_KEY!,
+  };
+  const configChanged =
+    !s3ClientInstance ||
+    s3ClientInstance.endpoint !== runtimeEnv.S3_ENDPOINT ||
+    s3ClientInstance.region !== runtimeEnv.S3_REGION ||
+    s3ClientInstance.accessKeyId !== credentials.accessKeyId ||
+    s3ClientInstance.secretAccessKey !== credentials.secretAccessKey ||
+    s3ClientInstance.forcePathStyle !== runtimeEnv.forcePathStyle;
+
+  if (configChanged) {
+    s3ClientInstance = {
+      endpoint: runtimeEnv.S3_ENDPOINT,
+      region: runtimeEnv.S3_REGION,
+      ...credentials,
+      forcePathStyle: runtimeEnv.forcePathStyle,
+      client: new S3Client({
+        region: runtimeEnv.S3_REGION,
+        endpoint: runtimeEnv.S3_ENDPOINT || undefined,
+        forcePathStyle: runtimeEnv.forcePathStyle,
+        credentials: {
+          ...credentials,
+        },
+      }),
+    };
   }
-  return s3ClientInstance;
+  if (!s3ClientInstance) {
+    throw new Error("S3 client could not be initialized.");
+  }
+  return s3ClientInstance.client;
 }
 
 export function sanitizeFileName(name: string): string {
@@ -65,6 +97,7 @@ export function validateReleaseFile(fileName: string, size: number): {
   contentType: string;
 } {
   const ext = getFileExtension(fileName);
+  const runtimeEnv = getEnv();
   if (!ext || !ALLOWED_EXTENSIONS.has(ext)) {
     return {
       ok: false,
@@ -83,10 +116,10 @@ export function validateReleaseFile(fileName: string, size: number): {
     };
   }
 
-  if (size > env.maxUploadBytes) {
+  if (size > runtimeEnv.maxUploadBytes) {
     return {
       ok: false,
-      error: `File exceeds maximum allowed size of ${env.MAX_UPLOAD_SIZE_MB} MB.`,
+      error: `File exceeds maximum allowed size of ${runtimeEnv.MAX_UPLOAD_SIZE_MB} MB.`,
       contentType: "application/octet-stream",
     };
   }
@@ -123,18 +156,19 @@ export async function uploadReleaseBinary(params: {
   storageKey: string;
   storageUrl: string | null;
 }> {
-  if (!env.isS3Configured) {
+  const runtimeEnv = getEnv();
+  if (!runtimeEnv.isS3Configured) {
     throw new Error("S3-compatible object storage is required to publish releases.");
   }
 
   const safeName = sanitizeFileName(params.fileName);
   const storageKey = `releases/${params.releaseId}/${safeName}`;
-  const client = getS3Client();
+  const client = getS3Client(runtimeEnv);
 
   await new Upload({
     client,
     params: {
-      Bucket: env.S3_BUCKET!,
+      Bucket: runtimeEnv.S3_BUCKET!,
       Key: storageKey,
       Body: params.body,
       ContentLength: params.fileSize,
@@ -147,7 +181,7 @@ export async function uploadReleaseBinary(params: {
     leavePartsOnError: false,
   }).done();
 
-  const publicBase = env.S3_PUBLIC_BASE_URL?.replace(/\/+$/, "");
+  const publicBase = runtimeEnv.S3_PUBLIC_BASE_URL?.replace(/\/+$/, "");
   const storageUrl = publicBase ? `${publicBase}/${storageKey}` : null;
   return {
     storageProvider: "s3",
@@ -161,13 +195,14 @@ export async function readReleaseBinaryStream(params: {
   storageKey: string;
 }): Promise<Readable | null> {
   if (params.storageProvider !== "s3") return null;
-  if (!env.isS3Configured) {
+  const runtimeEnv = getEnv();
+  if (!runtimeEnv.isS3Configured) {
     throw new Error("S3-compatible object storage is not configured.");
   }
 
-  const res = await getS3Client().send(
+  const res = await getS3Client(runtimeEnv).send(
     new GetObjectCommand({
-      Bucket: env.S3_BUCKET!,
+      Bucket: runtimeEnv.S3_BUCKET!,
       Key: params.storageKey,
     })
   );
@@ -194,14 +229,15 @@ export async function deleteReleaseBinary(params: {
   storageKey: string;
 }) {
   if (params.storageProvider === "s3") {
-    if (!env.isS3Configured) {
+    const runtimeEnv = getEnv();
+    if (!runtimeEnv.isS3Configured) {
       throw new Error("S3-compatible object storage is not configured.");
     }
     try {
-      const client = getS3Client();
+      const client = getS3Client(runtimeEnv);
       await client.send(
         new DeleteObjectCommand({
-          Bucket: env.S3_BUCKET!,
+          Bucket: runtimeEnv.S3_BUCKET!,
           Key: params.storageKey,
         })
       );

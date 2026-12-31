@@ -4,11 +4,12 @@ import { db } from "@/db";
 import { ensureSeeded } from "@/db/ensure-seed";
 import { mirrors, releases } from "@/db/schema";
 import { getAdminSession } from "@/lib/auth";
-import { env } from "@/lib/env";
+import { getEnv } from "@/lib/env";
 
 export const dynamic = "force-dynamic";
 
 export default async function AdminPage() {
+  const runtimeEnv = getEnv();
   const session = await getAdminSession();
 
   if (!session) {
@@ -17,9 +18,9 @@ export default async function AdminPage() {
         initialAdmin={null}
         initialReleases={[]}
         initialMirrors={[]}
-        storageMode={env.isS3Configured ? "s3" : "db"}
-        allowLegacyDbUploads={env.NODE_ENV !== "production"}
-        maxUploadSizeMb={env.MAX_UPLOAD_SIZE_MB}
+        storageMode={runtimeEnv.isS3Configured ? "s3" : "db"}
+        allowLegacyDbUploads={runtimeEnv.NODE_ENV !== "production"}
+        maxUploadSizeMb={runtimeEnv.MAX_UPLOAD_SIZE_MB}
       />
     );
   }
@@ -76,9 +77,9 @@ export default async function AdminPage() {
         isPrimary: m.isPrimary,
         notes: m.notes,
       }))}
-      storageMode={env.isS3Configured ? "s3" : "db"}
-      allowLegacyDbUploads={env.NODE_ENV !== "production"}
-      maxUploadSizeMb={env.MAX_UPLOAD_SIZE_MB}
+      storageMode={runtimeEnv.isS3Configured ? "s3" : "db"}
+      allowLegacyDbUploads={runtimeEnv.NODE_ENV !== "production"}
+      maxUploadSizeMb={runtimeEnv.MAX_UPLOAD_SIZE_MB}
     />
   );
 }

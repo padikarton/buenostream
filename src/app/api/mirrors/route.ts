@@ -1,18 +1,19 @@
 import { NextRequest, NextResponse } from "next/server";
-import { env } from "@/lib/env";
+import { getEnv } from "@/lib/env";
 import { getActiveApk, getActiveMirrors, getPrimaryBackupApkUrl } from "@/lib/releases";
 
 export const dynamic = "force-dynamic";
 
 export async function GET(req: NextRequest) {
   try {
+    const runtimeEnv = getEnv();
     const [activeMirrors, activeApk] = await Promise.all([
       getActiveMirrors(),
       getActiveApk(),
     ]);
 
     const origin =
-      env.NEXT_PUBLIC_APP_URL?.replace(/\/+$/, "") || req.nextUrl.origin;
+      runtimeEnv.NEXT_PUBLIC_APP_URL?.replace(/\/+$/, "") || req.nextUrl.origin;
     const backupApkUrl = await getPrimaryBackupApkUrl(activeApk);
     const primaryMirror = activeMirrors.find((m) => m.isPrimary) ?? activeMirrors[0];
 

@@ -4,7 +4,7 @@ import { db } from "@/db";
 import { ensureSeeded } from "@/db/ensure-seed";
 import { releases } from "@/db/schema";
 import { getAdminSession } from "@/lib/auth";
-import { env } from "@/lib/env";
+import { getEnv } from "@/lib/env";
 
 export const dynamic = "force-dynamic";
 
@@ -14,6 +14,7 @@ export async function GET() {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
+  const runtimeEnv = getEnv();
   await ensureSeeded();
 
   const items = await db
@@ -23,7 +24,7 @@ export async function GET() {
 
   return NextResponse.json({
     releases: items,
-    storageMode: env.isS3Configured ? "s3" : "db",
-    maxUploadSizeMb: env.MAX_UPLOAD_SIZE_MB,
+    storageMode: runtimeEnv.isS3Configured ? "s3" : "db",
+    maxUploadSizeMb: runtimeEnv.MAX_UPLOAD_SIZE_MB,
   });
 }

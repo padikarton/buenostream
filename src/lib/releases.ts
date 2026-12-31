@@ -4,7 +4,7 @@ import { Readable } from "node:stream";
 import { db } from "@/db";
 import { ensureSeeded } from "@/db/ensure-seed";
 import { mirrors, releases, type Mirror, type Release } from "@/db/schema";
-import { env } from "@/lib/env";
+import { getEnv } from "@/lib/env";
 import {
   readLegacyReleaseBinary,
   readReleaseBinaryStream,
@@ -87,7 +87,7 @@ export async function getPrimaryBackupApkUrl(activeApk: Release | null): Promise
   const activeMirrors = await getActiveMirrors();
   const backupMirror = activeMirrors.find((m) => !m.isPrimary && m.apkUrl);
   if (backupMirror?.apkUrl) return backupMirror.apkUrl;
-  return env.BACKUP_APK_URL || "https://mirror.buenostream.tv/buenostream-latest.apk";
+  return getEnv().BACKUP_APK_URL || "https://mirror.buenostream.tv/buenostream-latest.apk";
 }
 
 function toWebReadableStream(stream: Readable): ReadableStream<Uint8Array> {
