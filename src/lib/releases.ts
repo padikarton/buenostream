@@ -1,10 +1,14 @@
 import { NextResponse } from "next/server";
 import { and, asc, desc, eq, sql } from "drizzle-orm";
+import { Readable } from "node:stream";
 import { db } from "@/db";
 import { ensureSeeded } from "@/db/ensure-seed";
 import { mirrors, releases, type Mirror, type Release } from "@/db/schema";
 import { env } from "@/lib/env";
-import { readReleaseBinary } from "@/lib/storage";
+import {
+  readLegacyReleaseBinary,
+  readReleaseBinaryStream,
+} from "@/lib/storage";
 
 export async function getActiveApk(): Promise<Release | null> {
   await ensureSeeded();
@@ -86,6 +90,32 @@ export async function getPrimaryBackupApkUrl(activeApk: Release | null): Promise
   return env.BACKUP_APK_URL || "https://mirror.buenostream.tv/buenostream-latest.apk";
 }
 
+function toWebReadableStream(stream: Readable): ReadableStream<Uint8Array> {
+  const iterator = stream[Symbol.asyncIterator]();
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const result = await iterator.next();
+        if (result.done) {
+          controller.close();
+        } else {
+          controller.enqueue(
+            result.value instanceof Uint8Array
+              ? result.value
+              : new TextEncoder().encode(result.value)
+          );
+        }
+      } catch (err) {
+        controller.error(err);
+      }
+    },
+    async cancel() {
+      stream.destroy();
+      await iterator.return?.();
+    },
+  });
+}
+
 export async function buildReleaseDownloadResponse(
   release: Release,
   options?: { isLatestEndpoint?: boolean }
@@ -111,12 +141,44 @@ export async function buildReleaseDownloadResponse(
     return res;
   }
 
-  // Otherwise read from S3 via SDK or PostgreSQL release_blobs
-  const buffer = await readReleaseBinary({
-    releaseId: release.id,
-    storageProvider: release.storageProvider,
-    storageKey: release.storageKey,
-  });
+  const contentType =
+    release.category === "apk" || release.fileName.toLowerCase().endsWith(".apk")
+      ? "application/vnd.android.package-archive"
+      : release.contentType || "application/octet-stream";
+
+  const safeFilename = release.fileName.replace(/["\r\n]/g, "");
+  const headers = {
+    "Content-Type": contentType,
+    "Content-Disposition": `attachment; filename="${safeFilename}"`,
+    "Cache-Control": cacheHeader,
+    "X-Content-Type-Options": "nosniff",
+    "X-Release-Version": release.version,
+    "X-Release-SHA256": release.sha256,
+  };
+
+  if (release.storageProvider === "s3") {
+    const stream = await readReleaseBinaryStream({
+      storageProvider: release.storageProvider,
+      storageKey: release.storageKey,
+    });
+    if (!stream) {
+      return NextResponse.json(
+        { error: "Release binary not found in storage." },
+        { status: 404 }
+      );
+    }
+
+    return new NextResponse(toWebReadableStream(stream), {
+      status: 200,
+      headers: {
+        ...headers,
+        "Content-Length": String(release.fileSize),
+      },
+    });
+  }
+
+  // PostgreSQL bytea remains readable for legacy releases but is not used for new uploads.
+  const buffer = await readLegacyReleaseBinary(release.id);
 
   if (!buffer) {
     return NextResponse.json(
@@ -125,23 +187,11 @@ export async function buildReleaseDownloadResponse(
     );
   }
 
-  const contentType =
-    release.category === "apk" || release.fileName.toLowerCase().endsWith(".apk")
-      ? "application/vnd.android.package-archive"
-      : release.contentType || "application/octet-stream";
-
-  const safeFilename = release.fileName.replace(/["\r\n]/g, "");
-
   return new NextResponse(new Uint8Array(buffer), {
     status: 200,
     headers: {
-      "Content-Type": contentType,
+      ...headers,
       "Content-Length": String(buffer.length),
-      "Content-Disposition": `attachment; filename="${safeFilename}"`,
-      "Cache-Control": cacheHeader,
-      "X-Content-Type-Options": "nosniff",
-      "X-Release-Version": release.version,
-      "X-Release-SHA256": release.sha256,
     },
   });
 }

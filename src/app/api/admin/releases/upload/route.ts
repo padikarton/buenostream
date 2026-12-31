@@ -1,19 +1,183 @@
 import crypto from "node:crypto";
+import Busboy from "busboy";
+import { createWriteStream, createReadStream } from "node:fs";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Readable, Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { NextRequest, NextResponse } from "next/server";
 import { eq } from "drizzle-orm";
 import { db } from "@/db";
-import { releases } from "@/db/schema";
+import { releaseBlobs, releases } from "@/db/schema";
 import { getAdminSession } from "@/lib/auth";
 import { checkRateLimit, getClientIp } from "@/lib/rate-limit";
 import {
-  computeSha256,
   deleteReleaseBinary,
   sanitizeFileName,
   uploadReleaseBinary,
   validateReleaseFile,
 } from "@/lib/storage";
+import { env } from "@/lib/env";
 
 export const dynamic = "force-dynamic";
+
+type StagedUpload = {
+  fields: Record<string, string>;
+  fileName: string;
+  contentType: string;
+  fileSize: number;
+  sha256: string;
+  tempPath: string;
+};
+
+class UploadRequestError extends Error {}
+
+function toNodeReadable(stream: ReadableStream<Uint8Array>): Readable {
+  return Readable.from(
+    (async function* () {
+      const reader = stream.getReader();
+      let completed = false;
+      try {
+        while (true) {
+          const result = await reader.read();
+          if (result.done) {
+            completed = true;
+            return;
+          }
+          yield result.value;
+        }
+      } finally {
+        if (!completed) {
+          try {
+            await reader.cancel();
+          } catch (err) {
+            console.error("[buenostream] Failed to cancel upload stream:", err);
+          }
+        }
+        reader.releaseLock();
+      }
+    })()
+  );
+}
+
+async function stageMultipartUpload(
+  req: NextRequest,
+  tempPath: string
+): Promise<StagedUpload> {
+  const contentType = req.headers.get("content-type");
+  if (!contentType?.toLowerCase().startsWith("multipart/form-data;")) {
+    throw new UploadRequestError("A multipart form upload is required.");
+  }
+  if (!req.body) {
+    throw new UploadRequestError("The upload body is empty.");
+  }
+
+  const parser = Busboy({
+    headers: { "content-type": contentType },
+    limits: {
+      fileSize: env.maxUploadBytes,
+      files: 1,
+      fields: 16,
+      fieldSize: 64 * 1024,
+    },
+  });
+  const fields: Record<string, string> = {};
+  let fileName: string | null = null;
+  let fileContentType: string | null = null;
+  let fileSize = 0;
+  let sha256: string | null = null;
+  let fileTask: Promise<void> | null = null;
+  let fileError: unknown;
+  let fileCount = 0;
+  let inputError: string | null = null;
+
+  parser.on("field", (name, value, info) => {
+    if (info.valueTruncated) inputError = "An upload field is too large.";
+    fields[name] = value;
+  });
+  parser.on("fieldsLimit", () => {
+    inputError = "Too many upload fields.";
+  });
+  parser.on("filesLimit", () => {
+    inputError = "Only one file may be uploaded at a time.";
+  });
+  parser.on("file", (fieldName, file, info) => {
+    fileCount += 1;
+    if (fieldName !== "file" || fileCount > 1) {
+      inputError = "Only one file may be uploaded at a time.";
+      file.resume();
+      return;
+    }
+
+    const safeName = sanitizeFileName(info.filename || "release.bin");
+    const validation = validateReleaseFile(safeName, 1);
+    if (!validation.ok) {
+      inputError = validation.error ?? "Unsupported file.";
+      file.resume();
+      return;
+    }
+
+    const hash = crypto.createHash("sha256");
+    const hashingStream = new Transform({
+      transform(chunk: Buffer, _encoding, callback) {
+        fileSize += chunk.length;
+        hash.update(chunk);
+        callback(null, chunk);
+      },
+    });
+
+    fileName = safeName;
+    fileContentType = validation.contentType;
+    file.on("limit", () => {
+      inputError = `File exceeds maximum allowed size of ${env.MAX_UPLOAD_SIZE_MB} MB.`;
+    });
+    fileTask = pipeline(
+      file,
+      hashingStream,
+      createWriteStream(tempPath, { flags: "wx", mode: 0o600 })
+    ).then(() => {
+      if (file.truncated) {
+        throw new UploadRequestError(
+          `File exceeds maximum allowed size of ${env.MAX_UPLOAD_SIZE_MB} MB.`
+        );
+      }
+      sha256 = hash.digest("hex");
+    }).catch((err: unknown) => {
+      fileError = err;
+    });
+  });
+
+  let parserError: unknown;
+  try {
+    await pipeline(toNodeReadable(req.body), parser);
+  } catch (err) {
+    parserError = err;
+  }
+  if (fileTask) await fileTask;
+  if (fileError !== undefined) throw fileError;
+  if (parserError) {
+    throw new UploadRequestError("The multipart upload could not be parsed.");
+  }
+  if (inputError) throw new UploadRequestError(inputError);
+  if (!fileCount || !fileName || !fileContentType || !sha256) {
+    throw new UploadRequestError("A file upload is required.");
+  }
+
+  const validation = validateReleaseFile(fileName, fileSize);
+  if (!validation.ok) {
+    throw new UploadRequestError(validation.error ?? "Invalid uploaded file.");
+  }
+
+  return {
+    fields,
+    fileName,
+    contentType: fileContentType,
+    fileSize,
+    sha256,
+    tempPath,
+  };
+}
 
 function slugify(input: string): string {
   const base = input
@@ -43,133 +207,99 @@ export async function POST(req: NextRequest) {
     );
   }
 
+  if (env.NODE_ENV === "production" && !env.isS3Configured) {
+    return NextResponse.json(
+      {
+        error:
+          "Release publishing is disabled until S3-compatible object storage is configured.",
+      },
+      { status: 503 }
+    );
+  }
+
+  let tempDir: string | null = null;
   let releaseId: string | null = null;
   let uploadedStorage: {
-    storageProvider: "s3" | "db";
+    storageProvider: "s3";
     storageKey: string;
     storageUrl: string | null;
   } | null = null;
 
   try {
-    const formData = await req.formData();
-    const file = formData.get("file");
+    tempDir = await mkdtemp(join(tmpdir(), "buenostream-upload-"));
+    const staged = await stageMultipartUpload(req, join(tempDir, "release-upload"));
+    const {
+      fields,
+      fileName,
+      contentType,
+      fileSize,
+      sha256,
+    } = staged;
 
-    if (!(file instanceof File)) {
-      return NextResponse.json(
-        { error: "A file upload is required." },
-        { status: 400 }
-      );
-    }
-
-    const title = String(formData.get("title") ?? "").trim();
-    const categoryRaw = String(formData.get("category") ?? "apk").trim().toLowerCase();
+    const title = String(fields.title ?? "").trim();
+    const categoryRaw = String(fields.category ?? "apk").trim().toLowerCase();
     const category = ["apk", "patch", "media", "other"].includes(categoryRaw)
       ? categoryRaw
       : "other";
-    const version = String(formData.get("version") ?? "").trim();
-    const versionCodeRaw = String(formData.get("versionCode") ?? "").trim();
-    const mirrorUrlRaw = String(formData.get("mirrorUrl") ?? "").trim();
-    const releaseNotes = String(formData.get("releaseNotes") ?? "").trim();
+    const version = String(fields.version ?? "").trim();
+    const versionCodeRaw = String(fields.versionCode ?? "").trim();
+    const mirrorUrlRaw = String(fields.mirrorUrl ?? "").trim();
+    const releaseNotes = String(fields.releaseNotes ?? "").trim();
     const setAsActiveApk =
-      String(formData.get("setAsActiveApk") ?? "false") === "true" &&
+      String(fields.setAsActiveApk ?? "false") === "true" &&
       category === "apk";
-    const isVisible = String(formData.get("isVisible") ?? "true") !== "false";
+    const isVisible = String(fields.isVisible ?? "true") !== "false";
 
     if (!title || !version) {
-      return NextResponse.json(
-        { error: "Title and version are required." },
-        { status: 400 }
-      );
+      throw new UploadRequestError("Title and version are required.");
     }
 
     if (mirrorUrlRaw) {
       try {
         const parsedUrl = new URL(mirrorUrlRaw);
         if (!["http:", "https:"].includes(parsedUrl.protocol)) {
-          return NextResponse.json(
-            { error: "Mirror URL must use http or https." },
-            { status: 400 }
-          );
+          throw new UploadRequestError("Mirror URL must use http or https.");
         }
-      } catch {
-        return NextResponse.json(
-          { error: "Mirror URL is not a valid URL." },
-          { status: 400 }
-        );
+      } catch (err) {
+        if (err instanceof UploadRequestError) throw err;
+        throw new UploadRequestError("Mirror URL is not a valid URL.");
       }
     }
-
-    const safeName = sanitizeFileName(file.name);
-    const validation = validateReleaseFile(safeName, file.size);
-    if (!validation.ok) {
-      return NextResponse.json({ error: validation.error }, { status: 400 });
-    }
-
-    const arrayBuffer = await file.arrayBuffer();
-    const buffer = Buffer.from(arrayBuffer);
-    const sha256 = computeSha256(buffer);
-    releaseId = crypto.randomUUID();
 
     const versionCode = versionCodeRaw ? parseInt(versionCodeRaw, 10) : null;
     const validVersionCode =
       versionCode !== null && Number.isFinite(versionCode) ? versionCode : null;
+    const newReleaseId = crypto.randomUUID();
+    releaseId = newReleaseId;
 
-    const slug = slugify(`${title}-${version}`);
+    let storage: {
+      storageProvider: "s3" | "db";
+      storageKey: string;
+      storageUrl: string | null;
+    };
+    const legacyDevBlob =
+      env.isS3Configured
+        ? null
+        : await readFile(/*turbopackIgnore: true*/ staged.tempPath);
 
-    // Note: if storageProvider === 'db', releaseBlobs has FK -> releases.id,
-    // so we insert metadata first or wrap cleanly; for S3 we can upload binary first.
-    if (process.env.S3_BUCKET && process.env.S3_ACCESS_KEY_ID) {
-      uploadedStorage = await uploadReleaseBinary({
-        releaseId,
-        category,
-        fileName: safeName,
-        contentType: validation.contentType,
-        buffer,
+    if (env.isS3Configured) {
+      const s3Storage = await uploadReleaseBinary({
+        releaseId: newReleaseId,
+        fileName,
+        contentType,
+        body: createReadStream(/*turbopackIgnore: true*/ staged.tempPath),
+        fileSize,
       });
-
-      const created = await db.transaction(async (tx) => {
-        if (setAsActiveApk) {
-          await tx
-            .update(releases)
-            .set({ isActiveApk: false, updatedAt: new Date() })
-            .where(eq(releases.isActiveApk, true));
-        }
-
-        const [row] = await tx
-          .insert(releases)
-          .values({
-            id: releaseId!,
-            title,
-            slug,
-            category,
-            version,
-            versionCode: validVersionCode,
-            fileName: safeName,
-            contentType: validation.contentType,
-            fileSize: buffer.length,
-            sha256,
-            storageProvider: uploadedStorage!.storageProvider,
-            storageKey: uploadedStorage!.storageKey,
-            storageUrl: uploadedStorage!.storageUrl,
-            mirrorUrl: mirrorUrlRaw || null,
-            releaseNotes,
-            isActiveApk: setAsActiveApk,
-            isVisible,
-            isArchived: false,
-            downloadCount: 0,
-            publishedAt: new Date(),
-            updatedAt: new Date(),
-          })
-          .returning();
-
-        return row;
-      });
-
-      return NextResponse.json({ ok: true, release: created }, { status: 201 });
+      storage = s3Storage;
+      uploadedStorage = s3Storage;
+    } else {
+      storage = {
+        storageProvider: "db",
+        storageKey: `releases/${newReleaseId}/${fileName}`,
+        storageUrl: null,
+      };
     }
 
-    // DB blob fallback transaction
-    const storageKey = `releases/${category}/${releaseId}-${safeName}`;
     const created = await db.transaction(async (tx) => {
       if (setAsActiveApk) {
         await tx
@@ -181,19 +311,19 @@ export async function POST(req: NextRequest) {
       const [row] = await tx
         .insert(releases)
         .values({
-          id: releaseId!,
+          id: newReleaseId,
           title,
-          slug,
+          slug: slugify(`${title}-${version}`),
           category,
           version,
           versionCode: validVersionCode,
-          fileName: safeName,
-          contentType: validation.contentType,
-          fileSize: buffer.length,
+          fileName,
+          contentType,
+          fileSize,
           sha256,
-          storageProvider: "db",
-          storageKey,
-          storageUrl: null,
+          storageProvider: storage.storageProvider,
+          storageKey: storage.storageKey,
+          storageUrl: storage.storageUrl,
           mirrorUrl: mirrorUrlRaw || null,
           releaseNotes,
           isActiveApk: setAsActiveApk,
@@ -205,30 +335,40 @@ export async function POST(req: NextRequest) {
         })
         .returning();
 
-      return row;
-    });
+      if (legacyDevBlob) {
+        await tx.insert(releaseBlobs).values({
+          releaseId: newReleaseId,
+          data: legacyDevBlob,
+        });
+      }
 
-    await uploadReleaseBinary({
-      releaseId,
-      category,
-      fileName: safeName,
-      contentType: validation.contentType,
-      buffer,
+      return row;
     });
 
     return NextResponse.json({ ok: true, release: created }, { status: 201 });
   } catch (err) {
     console.error("[buenostream] /api/admin/releases/upload error:", err);
-    if (releaseId && uploadedStorage) {
+    if (uploadedStorage && releaseId) {
       await deleteReleaseBinary({
         releaseId,
         storageProvider: uploadedStorage.storageProvider,
         storageKey: uploadedStorage.storageKey,
-      }).catch(() => {});
+      });
     }
     return NextResponse.json(
-      { error: "Failed to upload release." },
-      { status: 500 }
+      {
+        error:
+          err instanceof UploadRequestError
+            ? err.message
+            : "Failed to upload release.",
+      },
+      { status: err instanceof UploadRequestError ? 400 : 500 }
     );
+  } finally {
+    if (tempDir) {
+      await rm(tempDir, { recursive: true, force: true }).catch((err) => {
+        console.error("[buenostream] Failed to remove staged upload:", err);
+      });
+    }
   }
 }

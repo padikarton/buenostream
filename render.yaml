@@ -25,6 +25,7 @@ services:
         sync: false
       - key: MAX_UPLOAD_SIZE_MB
         value: "250"
+      # Required together with the secret key below for durable release uploads.
       - key: S3_ENDPOINT
         sync: false
       - key: S3_REGION

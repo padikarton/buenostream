@@ -1,10 +1,10 @@
-import crypto from "node:crypto";
+import { Upload } from "@aws-sdk/lib-storage";
 import {
   DeleteObjectCommand,
   GetObjectCommand,
-  PutObjectCommand,
   S3Client,
 } from "@aws-sdk/client-s3";
+import { Readable } from "node:stream";
 import { eq } from "drizzle-orm";
 import { db } from "@/db";
 import { releaseBlobs } from "@/db/schema";
@@ -112,85 +112,77 @@ export function validateReleaseFile(fileName: string, size: number): {
   };
 }
 
-export function computeSha256(buffer: Buffer): string {
-  return crypto.createHash("sha256").update(buffer).digest("hex");
-}
-
 export async function uploadReleaseBinary(params: {
   releaseId: string;
-  category: string;
   fileName: string;
   contentType: string;
-  buffer: Buffer;
+  body: Readable;
+  fileSize: number;
 }): Promise<{
-  storageProvider: "s3" | "db";
+  storageProvider: "s3";
   storageKey: string;
   storageUrl: string | null;
 }> {
-  const safeName = sanitizeFileName(params.fileName);
-  const storageKey = `releases/${params.category}/${params.releaseId}-${safeName}`;
-
-  if (env.isS3Configured) {
-    const client = getS3Client();
-    await client.send(
-      new PutObjectCommand({
-        Bucket: env.S3_BUCKET!,
-        Key: storageKey,
-        Body: params.buffer,
-        ContentType: params.contentType,
-        ContentDisposition: `attachment; filename="${safeName}"`,
-        Metadata: {
-          "release-id": params.releaseId,
-          category: params.category,
-        },
-      })
-    );
-
-    const publicBase = env.S3_PUBLIC_BASE_URL?.replace(/\/+$/, "");
-    const storageUrl = publicBase ? `${publicBase}/${storageKey}` : null;
-
-    return {
-      storageProvider: "s3",
-      storageKey,
-      storageUrl,
-    };
+  if (!env.isS3Configured) {
+    throw new Error("S3-compatible object storage is required to publish releases.");
   }
 
-  // Fallback when S3 env vars are absent: store binary in PostgreSQL (never container filesystem)
-  await db.insert(releaseBlobs).values({
-    releaseId: params.releaseId,
-    data: params.buffer,
-  });
+  const safeName = sanitizeFileName(params.fileName);
+  const storageKey = `releases/${params.releaseId}/${safeName}`;
+  const client = getS3Client();
 
+  await new Upload({
+    client,
+    params: {
+      Bucket: env.S3_BUCKET!,
+      Key: storageKey,
+      Body: params.body,
+      ContentLength: params.fileSize,
+      ContentType: params.contentType,
+      ContentDisposition: `attachment; filename="${safeName}"`,
+      Metadata: { "release-id": params.releaseId },
+    },
+    queueSize: 2,
+    partSize: 5 * 1024 * 1024,
+    leavePartsOnError: false,
+  }).done();
+
+  const publicBase = env.S3_PUBLIC_BASE_URL?.replace(/\/+$/, "");
+  const storageUrl = publicBase ? `${publicBase}/${storageKey}` : null;
   return {
-    storageProvider: "db",
+    storageProvider: "s3",
     storageKey,
-    storageUrl: null,
+    storageUrl,
   };
 }
 
-export async function readReleaseBinary(params: {
-  releaseId: string;
+export async function readReleaseBinaryStream(params: {
   storageProvider: string;
   storageKey: string;
-}): Promise<Buffer | null> {
-  if (params.storageProvider === "s3" && env.isS3Configured) {
-    const client = getS3Client();
-    const res = await client.send(
-      new GetObjectCommand({
-        Bucket: env.S3_BUCKET!,
-        Key: params.storageKey,
-      })
-    );
-    if (!res.Body) return null;
-    const bytes = await res.Body.transformToByteArray();
-    return Buffer.from(bytes);
+}): Promise<Readable | null> {
+  if (params.storageProvider !== "s3") return null;
+  if (!env.isS3Configured) {
+    throw new Error("S3-compatible object storage is not configured.");
   }
 
+  const res = await getS3Client().send(
+    new GetObjectCommand({
+      Bucket: env.S3_BUCKET!,
+      Key: params.storageKey,
+    })
+  );
+  if (!res.Body) return null;
+  if (res.Body instanceof Readable) return res.Body;
+  throw new Error("Object storage did not return a Node.js response stream.");
+}
+
+export async function readLegacyReleaseBinary(
+  releaseId: string
+): Promise<Buffer | null> {
   const rows = await db
     .select({ data: releaseBlobs.data })
     .from(releaseBlobs)
-    .where(eq(releaseBlobs.releaseId, params.releaseId))
+    .where(eq(releaseBlobs.releaseId, releaseId))
     .limit(1);
 
   return rows[0]?.data ?? null;
@@ -201,7 +193,10 @@ export async function deleteReleaseBinary(params: {
   storageProvider: string;
   storageKey: string;
 }) {
-  if (params.storageProvider === "s3" && env.isS3Configured) {
+  if (params.storageProvider === "s3") {
+    if (!env.isS3Configured) {
+      throw new Error("S3-compatible object storage is not configured.");
+    }
     try {
       const client = getS3Client();
       await client.send(

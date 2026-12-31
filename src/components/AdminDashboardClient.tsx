@@ -69,6 +69,7 @@ interface AdminDashboardClientProps {
   initialReleases: AdminReleaseItem[];
   initialMirrors: AdminMirrorItem[];
   storageMode: "s3" | "db";
+  allowLegacyDbUploads: boolean;
   maxUploadSizeMb: number;
 }
 
@@ -77,6 +78,7 @@ export function AdminDashboardClient({
   initialReleases,
   initialMirrors,
   storageMode,
+  allowLegacyDbUploads,
   maxUploadSizeMb,
 }: AdminDashboardClientProps) {
   const [admin, setAdmin] = useState<AdminUserSummary | null>(initialAdmin);
@@ -496,13 +498,26 @@ export function AdminDashboardClient({
                 <>
                   <Database className="h-4 w-4 text-amber-400" />
                   <span className="text-sm font-bold text-amber-200">
-                    PostgreSQL Blob (Dev Fallback)
+                    {allowLegacyDbUploads
+                      ? "PostgreSQL Blob (Dev only)"
+                      : "PostgreSQL Blob (Legacy only)"}
                   </span>
                 </>
               )}
             </div>
           </div>
         </section>
+
+        {storageMode !== "s3" && (
+          <div
+            role="alert"
+            className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-100"
+          >
+            {allowLegacyDbUploads
+              ? "S3-compatible object storage is not configured. Development uploads use PostgreSQL blobs; configure S3/R2 before deploying because PostgreSQL blobs are not durable artifact storage."
+              : "S3-compatible object storage is not configured. PostgreSQL blobs are available only for legacy downloads; publishing uploads is disabled. Configure the complete S3/R2 credentials in the server environment."}
+          </div>
+        )}
 
         {/* Tab Switcher */}
         <div className="flex items-center gap-2 border-b border-white/10 pb-3">
@@ -688,7 +703,10 @@ export function AdminDashboardClient({
 
                 <button
                   type="submit"
-                  disabled={uploading}
+                  disabled={
+                    uploading ||
+                    (storageMode !== "s3" && !allowLegacyDbUploads)
+                  }
                   className="flex h-10 w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-cyan-400 to-emerald-400 text-xs font-bold text-slate-950 transition hover:brightness-110 disabled:opacity-60"
                 >
                   <CloudUpload className="h-4 w-4" />

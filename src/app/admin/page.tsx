@@ -18,6 +18,7 @@ export default async function AdminPage() {
         initialReleases={[]}
         initialMirrors={[]}
         storageMode={env.isS3Configured ? "s3" : "db"}
+        allowLegacyDbUploads={env.NODE_ENV !== "production"}
         maxUploadSizeMb={env.MAX_UPLOAD_SIZE_MB}
       />
     );
@@ -76,6 +77,7 @@ export default async function AdminPage() {
         notes: m.notes,
       }))}
       storageMode={env.isS3Configured ? "s3" : "db"}
+      allowLegacyDbUploads={env.NODE_ENV !== "production"}
       maxUploadSizeMb={env.MAX_UPLOAD_SIZE_MB}
     />
   );

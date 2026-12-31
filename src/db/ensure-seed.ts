@@ -82,7 +82,7 @@ async function runSeedInternal() {
   const [{ value: releaseCount }] = await db.select({ value: count() }).from(releases);
   const [{ value: mirrorCount }] = await db.select({ value: count() }).from(mirrors);
 
-  if (releaseCount === 0) {
+  if (releaseCount === 0 && env.NODE_ENV !== "production") {
     const backupApkUrl =
       env.BACKUP_APK_URL ?? "https://mirror.buenostream.tv/buenostream-latest.apk";
 

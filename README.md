@@ -47,7 +47,7 @@ Public live country TV directory, cinema HLS player, companion Android APK distr
 
 ## Object Storage (Cloudflare R2 / AWS S3)
 
-In production on Render, container filesystems are ephemeral. Configure S3-compatible object storage environment variables so `/admin` uploads binaries directly to Cloudflare R2 or AWS S3:
+In production on Render, container filesystems are ephemeral. Configure all required S3-compatible object storage environment variables before publishing releases. Uploads are streamed to a temporary file and then uploaded to Cloudflare R2 or AWS S3; production publishing is disabled unless object storage is configured. PostgreSQL `bytea` remains readable for legacy releases and is used only as a development fallback. Synthetic sample releases (including the 213-byte placeholder APK) are seeded only in non-production environments.
 
 - `S3_ENDPOINT`: e.g., `https://<account-id>.r2.cloudflarestorage.com` (omit for standard AWS S3)
 - `S3_REGION`: `auto` for Cloudflare R2 or your AWS region (e.g., `us-east-1`)
